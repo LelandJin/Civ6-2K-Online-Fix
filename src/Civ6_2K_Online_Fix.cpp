@@ -171,15 +171,15 @@ CommandLineOptions ParseCommandLine() {
 void PrintHelp() {
     ConsoleLine(civ6fix::kProductVersionWide);
     ConsoleLine(L"用法：Civ6_2K_Online_Fix.exe [选项]");
-    ConsoleLine(L"  无参数              打开 GUI，只监听；推荐在 Steam 手动选择 DX11/DX12");
-    ConsoleLine(L"  --watch-only        只监听，由用户自行启动 Steam（默认行为）");
+    ConsoleLine(L"  无参数              打开 GUI；默认不主动启动游戏或修改网络配置");
+    ConsoleLine(L"  --watch-only        不主动启动 Steam，仍执行支持的游戏进程修复");
     ConsoleLine(L"  --auto-launch-steam 显式请求 Steam 默认启动项；不保证渲染器");
     ConsoleLine(L"  --no-gui              无窗口运行（可与上述启动模式组合）");
     ConsoleLine(L"  --daemon              后台常驻守护（隐藏启动，自动循环守护每次启动的游戏）");
     ConsoleLine(L"  --install-autostart   写入开机自启常驻守护（HKCU Run -> --daemon）");
     ConsoleLine(L"  --uninstall-autostart 移除开机常驻守护并停止后台实例");
-    ConsoleLine(L"  --stop                停止正在后台运行的守护实例");
-    ConsoleLine(L"  --repair-net-mods     一键清理 hosts 死链、修复失效 DoH/虚拟网卡 DNS、代理白名单与重置模组缓存");
+    ConsoleLine(L"  --stop                请求现有 GUI/守护安全退出，不移除登录启动项");
+    ConsoleLine(L"  --repair-net-mods     显式修复工具标记 hosts/代理/模组，先备份，需管理员授权；不修改 DNS/DoH/路由");
     ConsoleLine(L"  --diagnose          只读检查 Steam 安装、进程和 Build Profile");
     ConsoleLine(L"  --observe-candidate 维护者：监听只读候选，输出服务状态变化，不启动游戏");
     ConsoleLine(L"  --self-test         纯离线核心自检，不枚举或打开游戏进程");
@@ -313,6 +313,7 @@ int RunHeadless(civ6fix::Logger& logger, bool autoLaunchSteam) {
     civ6fix::Win32FixPlatform platform(logger);
     civ6fix::SessionOptions options;
     options.launchViaSteam = autoLaunchSteam;
+    options.automaticUserRepair = civ6fix::ReadAutomaticUserRepairPreference();
     civ6fix::FixSession session(platform, observer, options);
     return civ6fix::ExitCodeForSessionResult(session.Run());
 }
@@ -418,6 +419,14 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE previousInstance
         return (regOk && stopOk) ? 0 : 9;
     }
     if (commandLine.repairNetMods) {
+        // Explicit repair must not run beside an existing GUI/headless session.
+        HANDLE rawMutex = CreateMutexW(nullptr, FALSE, kInstanceMutexName);
+        const DWORD mutexError = GetLastError();
+        if (!rawMutex) { ConsoleLine(L"无法建立单实例锁；未修复配置。"); return 9; }
+        ScopedHandle repairInstance(rawMutex);
+        if (mutexError == ERROR_ALREADY_EXISTS) {
+            ConsoleLine(L"请先退出已有修复/守护实例，再执行网络/模组修复。"); return 9;
+        }
         std::wstring summary;
         const bool ok = civ6fix::RepairNetworkAndMods(logger, true, true, summary);
         ConsoleLine(summary);
@@ -462,6 +471,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE previousInstance
     civ6fix::SessionOptions options;
     options.launchViaSteam = autoLaunchSteam;
     options.infiniteWait = true;
+    options.automaticUserRepair = civ6fix::ReadAutomaticUserRepairPreference();
     options.residentGuardian = commandLine.daemon;
     options.retrySteamRestartStub = true;
     options.targetPollMs = 50U;

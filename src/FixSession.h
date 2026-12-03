@@ -47,6 +47,7 @@ enum class SessionResult {
     GuardInstallFailedRestoredProtectionUncertainAllocationRetained,
     GuardInstallFailedStateUncertainAllocationRetained,
     TargetWaitFailedHookKept,
+    UserConfigurationRepairFailedNoWrite,
 };
 
 constexpr int ExitCodeForSessionResult(SessionResult result) noexcept {
@@ -181,6 +182,8 @@ public:
     virtual ~IFixSessionPlatform() = default;
 
     virtual PreparationResult Prepare() = 0;
+    // Explicit opt-in only; default implementations must not imply successful repair.
+    virtual bool ConfigureUserEnvironment(std::wstring&) { return false; }
     virtual bool LaunchViaSteam(std::wstring& detail) = 0;
     virtual TargetScanResult ScanForTarget() = 0;
     virtual RuntimeValidationResult ValidateRuntime(
@@ -209,6 +212,7 @@ struct SessionOptions {
     std::uint32_t targetPollMs = 25;
     std::uint32_t monitorTimeoutMs = 90U * 1000U;
     std::uint32_t monitorPollMs = 10;
+    bool automaticUserRepair = false;
 };
 
 class FixSession {

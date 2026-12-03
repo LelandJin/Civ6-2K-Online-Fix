@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -890,10 +891,8 @@ PreparationResult Win32FixPlatform::Prepare() {
         return {PreparationOutcome::UnsupportedBuild,
                 L"当前游戏构建没有匹配的 Build Profile。",std::move(inspected)};
     }
-    std::wstring envDetail;
-    RepairNetworkAndMods(impl_->logger, false, false, envDetail);
     return {PreparationOutcome::Ready,
-            L"已发现 Steam 安装并完成构建预检与 2K/模组环境自检。",std::move(inspected)};
+            L"已发现 Steam 安装并完成只读构建预检。",std::move(inspected)};
     } catch (const std::exception& error) {
         impl_->logger.Event("preparation_exception_no_action",
                             "\"detail\":\"" +
@@ -1590,66 +1589,25 @@ bool IsGameProcessRunningNow() {
             return true;
         }
     } while (Process32NextW(snapshot.Get(), &entry));
-    return false;
+    return GetLastError() != ERROR_NO_MORE_FILES;
 }
 
-bool WriteRegistryStringValue(HKEY root, const wchar_t* subkey,
-                              const wchar_t* valueName,
-                              const std::wstring& data) {
-    HKEY key = nullptr;
-#pragma warning(suppress : 6553)
-    if (RegOpenKeyExW(root, subkey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
-        return false;
-    }
-    const DWORD bytes =
-        static_cast<DWORD>((data.size() + 1U) * sizeof(wchar_t));
-    const LONG status = RegSetValueExW(
-        key, valueName, 0, REG_SZ,
-        reinterpret_cast<const BYTE*>(data.c_str()), bytes);
-    RegCloseKey(key);
-    return status == ERROR_SUCCESS;
-}
+// Review draft: helpers are inside Win32FixPlatform.cpp's unnamed namespace.
+namespace fs = std::filesystem;
+constexpr wchar_t kEnvironmentKey[] = L"Environment";
+constexpr wchar_t kInternetSettingsKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 
-bool EnsureNoProxyEnvironment(Logger& logger) {
-    std::wstring current;
-    const auto regValue =
-        ReadRegistryString(HKEY_CURRENT_USER, L"Environment", L"NO_PROXY");
-    if (regValue.has_value()) {
-        current = *regValue;
-    } else {
-        std::vector<wchar_t> envBuf(32768);
-        const DWORD len = GetEnvironmentVariableW(
-            L"NO_PROXY", envBuf.data(), static_cast<DWORD>(envBuf.size()));
-        if (len > 0 && len < envBuf.size()) {
-            current.assign(envBuf.data(), len);
-        }
+bool PlainDirectoryChain(fs::path path) {
+    if (path.empty() || !path.is_absolute()) return false;
+    for (;;) {
+        const DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        const auto parent = path.parent_path();
+        if (parent.empty() || parent == path) return true;
+        path = parent;
     }
-    const std::wstring updated = EnsureNoProxyBypassList(current);
-    SetEnvironmentVariableW(L"NO_PROXY", updated.c_str());
-    SetEnvironmentVariableW(L"no_proxy", updated.c_str());
-    const bool persistedUpper = WriteRegistryStringValue(
-        HKEY_CURRENT_USER, L"Environment", L"NO_PROXY", updated);
-    const bool persistedLower = WriteRegistryStringValue(
-        HKEY_CURRENT_USER, L"Environment", L"no_proxy", updated);
-
-    constexpr wchar_t kInternetSettingsKey[] =
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
-    const auto proxyOverride = ReadRegistryString(
-        HKEY_CURRENT_USER, kInternetSettingsKey, L"ProxyOverride");
-    if (proxyOverride.has_value()) {
-        const std::wstring updatedOverride =
-            EnsureInternetProxyOverrideList(*proxyOverride);
-        if (updatedOverride != *proxyOverride) {
-            WriteRegistryStringValue(HKEY_CURRENT_USER, kInternetSettingsKey,
-                                     L"ProxyOverride", updatedOverride);
-        }
-    }
-
-    logger.Event("network_no_proxy_ensured",
-                 "\"persisted\":" +
-                     std::string((persistedUpper && persistedLower) ? "true"
-                                                                    : "false"));
-    return persistedUpper && persistedLower;
 }
 
 std::filesystem::path Civ6AppDataRoot() {
@@ -1657,103 +1615,365 @@ std::filesystem::path Civ6AppDataRoot() {
     const DWORD n = GetEnvironmentVariableW(
         L"LOCALAPPDATA", localAppData.data(),
         static_cast<DWORD>(localAppData.size()));
-    if (!n || n >= localAppData.size()) {
-        return {};
-    }
-    return std::filesystem::path(std::wstring(localAppData.data(), n)) /
+    if (!n || n >= localAppData.size()) return {};
+    return fs::path(std::wstring(localAppData.data(), n)) /
            L"Firaxis Games" / L"Sid Meier's Civilization VI";
 }
 
-bool RepairUserOptionsAutoModDownload(Logger& logger) {
-    const auto appData = Civ6AppDataRoot();
-    if (appData.empty()) {
-        return false;
-    }
-    const auto optionsPath = appData / L"UserOptions.txt";
-    const auto text = ReadTextFile(optionsPath);
-    if (!text.has_value()) {
-        return false;
-    }
-    bool modified = false;
-    const std::string updated = EnsureAutoModDownloadEnabled(*text, modified);
-    if (!modified) {
-        logger.Event("user_options_automoddownload_ok", "\"changed\":false");
-        return true;
-    }
-    std::ofstream out(optionsPath, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        return false;
-    }
-    out.write(updated.data(), static_cast<std::streamsize>(updated.size()));
-    out.flush();
-    const bool ok = out.good();
-    logger.Event("user_options_automoddownload_ok",
-                 "\"changed\":" + std::string(ok ? "true" : "false"));
-    return ok;
+// Keep each repair's original state in a new directory; never overwrite it.
+fs::path NewRepairBackup(const fs::path& root) {
+    if (!PlainDirectoryChain(root)) return {};
+    UCHAR random[16]{};
+    if (BCryptGenRandom(nullptr, random, sizeof(random),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return {};
+    constexpr wchar_t digits[] = L"0123456789abcdef";
+    std::wstring name = L"Civ6Fix-backup-";
+    for (const auto b : random) { name += digits[b >> 4]; name += digits[b & 15]; }
+    auto path = root / name;
+    if (!CreateDirectoryW(path.c_str(), nullptr) || !PlainDirectoryChain(path)) return {};
+    return path;
 }
 
-bool CleanModDatabaseAndCache(Logger& logger) {
-    if (IsGameProcessRunningNow()) {
-        logger.Event("mod_cache_clean_skipped_game_running");
-        return false;
-    }
-    const auto appData = Civ6AppDataRoot();
-    if (appData.empty()) {
-        return false;
-    }
-    std::error_code ec;
-    const auto modsDb = appData / L"Mods.sqlite";
-    if (std::filesystem::is_regular_file(modsDb, ec) && !ec) {
-        const auto backupDb = appData / L"Mods.sqlite.v21.bak";
-        std::filesystem::copy_file(
-            modsDb, backupDb,
-            std::filesystem::copy_options::overwrite_existing, ec);
-        ec.clear();
-        std::filesystem::remove(modsDb, ec);
-    }
-    const auto cacheDir = appData / L"Cache";
-    if (std::filesystem::is_directory(cacheDir, ec) && !ec) {
-        for (std::filesystem::directory_iterator it(cacheDir, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            std::error_code rmEc;
-            std::filesystem::remove_all(it->path(), rmEc);
-        }
-    }
-    logger.Event("mod_cache_cleaned", "\"mods_db_reset\":true");
+bool WriteNewVerified(const fs::path& path, const std::string& bytes) {
+    if (bytes.size() > 16U * 1024U * 1024U) return false;
+    ScopedHandle file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file.Valid()) return false;
+    DWORD count = 0;
+    if (!WriteFile(file.Get(), bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) ||
+        count != bytes.size() || !FlushFileBuffers(file.Get())) return false;
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(file.Get(), zero, nullptr, FILE_BEGIN)) return false;
+    std::string check(bytes.size(), '\0');
+    if (!ReadFile(file.Get(), check.data(), static_cast<DWORD>(check.size()), &count, nullptr) ||
+        count != check.size() || check != bytes) return false;
+    char extra = 0;
+    return ReadFile(file.Get(), &extra, 1, &count, nullptr) && count == 0;
+}
+
+std::optional<std::string> ReadRawRepairFile(const fs::path& path) {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return std::nullopt;
+    ScopedHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file.Valid()) return std::nullopt;
+    BY_HANDLE_FILE_INFORMATION info{};
+    LARGE_INTEGER size{};
+    if (!GetFileInformationByHandle(file.Get(), &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !GetFileSizeEx(file.Get(), &size) || size.QuadPart < 0 || size.QuadPart > 16 * 1024 * 1024)
+        return std::nullopt;
+    std::string data(static_cast<std::size_t>(size.QuadPart), '\0');
+    DWORD count = 0;
+    if (!ReadFile(file.Get(), data.data(), static_cast<DWORD>(data.size()), &count, nullptr) ||
+        count != data.size()) return std::nullopt;
+    char extra = 0;
+    if (!ReadFile(file.Get(), &extra, 1, &count, nullptr) || count != 0) return std::nullopt;
+    return data;
+}
+
+struct RegistryRepairValue {
+    bool present = false;
+    DWORD type = REG_SZ;
+    std::vector<BYTE> bytes;
+};
+
+bool ReadRepairValue(const wchar_t* subkey, const wchar_t* name, RegistryRepairValue& result) {
+    result = {};
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        return false; // Do not create or guess the state of a missing/inaccessible key.
+    DWORD size = 0;
+    LONG rc = RegQueryValueExW(key, name, nullptr, &result.type, nullptr, &size);
+    if (rc == ERROR_FILE_NOT_FOUND) { RegCloseKey(key); return true; }
+    if (rc != ERROR_SUCCESS || size > 65536U) { RegCloseKey(key); return false; }
+    result.bytes.resize(size);
+    DWORD readSize = size;
+    rc = RegQueryValueExW(key, name, nullptr, &result.type, result.bytes.data(), &readSize);
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS || readSize != size) return false;
+    result.present = true;
     return true;
 }
 
-bool RunElevated2KNetworkOptimization(Logger& logger) {
-    const wchar_t* psCommand =
-        L"-NoProfile -ExecutionPolicy Bypass -Command \""
-        L"Remove-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\InterfaceSpecificParameters\\*\\DohInterfaceSettings\\Doh\\*' -Recurse -Force -EA SilentlyContinue; "
-        L"Get-DnsClientServerAddress -AddressFamily IPv6 | Where-Object { $_.ServerAddresses -contains 'fec0:0:0:ffff::1' } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -EA SilentlyContinue }; "
-        L"$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -EA SilentlyContinue | Where-Object { $_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric | Select-Object -First 1; "
-        L"if ($r) { & netsh.exe dns delete interface name=$($r.InterfaceIndex) setting=all | Out-Null; Set-DnsClientServerAddress -InterfaceIndex $r.InterfaceIndex -ResetServerAddresses -EA SilentlyContinue; Set-DnsClientServerAddress -InterfaceIndex $r.InterfaceIndex -ServerAddresses @('223.5.5.5','119.29.29.29',$r.NextHop) -EA SilentlyContinue }; "
-        L"Get-NetAdapter | Where-Object { $_.Name -match 'UU|wg|WireGuard|ZeroTier|Tailscale|Radmin|Hamachi' -or $_.InterfaceDescription -match 'UU|WireGuard|ZeroTier|Tailscale' } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ResetServerAddresses -EA SilentlyContinue }; "
-        L"$hp = \\\"$env:SystemRoot\\System32\\drivers\\etc\\hosts\\\"; "
-        L"$lines = @(if (Test-Path -LiteralPath $hp) { [IO.File]::ReadAllLines($hp) | Where-Object { $_ -notmatch 'firaxislive\\.com|\\.my\\.2k\\.com|2kcoretech\\.online|portal\\.2k\\.com|Civ6_2K_Online_Fix' } }); "
-        L"[IO.File]::WriteAllLines($hp, [string[]]$lines, [Text.UTF8Encoding]::new($false)); "
-        L"foreach ($ip in @('3.142.180.99','16.58.249.109','18.190.81.0','34.238.208.209','3.17.17.185','16.58.57.108','3.149.185.166','23.56.109.78','34.225.2.254','23.56.109.70')) { Remove-NetRoute -DestinationPrefix \\\"$ip/32\\\" -Confirm:$false -EA SilentlyContinue }; "
-        L"ipconfig /flushdns | Out-Null\"";
+bool SameRepairValue(const RegistryRepairValue& a, const RegistryRepairValue& b) {
+    return a.present == b.present && (!a.present || (a.type == b.type && a.bytes == b.bytes));
+}
 
+std::optional<std::wstring> RepairValueText(const RegistryRepairValue& value) {
+    if (!value.present) return std::wstring{};
+    if ((value.type != REG_SZ && value.type != REG_EXPAND_SZ) ||
+        value.bytes.size() < sizeof(wchar_t) || value.bytes.size() % sizeof(wchar_t)) return std::nullopt;
+    std::wstring text(value.bytes.size() / sizeof(wchar_t), L'\0');
+    std::memcpy(text.data(), value.bytes.data(), value.bytes.size());
+    if (text.back() != L'\0' || text.find(L'\0') != text.size() - 1) return std::nullopt;
+    text.pop_back();
+    return text;
+}
+
+RegistryRepairValue RepairTextValue(const std::wstring& text, DWORD type) {
+    RegistryRepairValue value;
+    value.present = true;
+    value.type = type;
+    const auto* begin = reinterpret_cast<const BYTE*>(text.c_str());
+    value.bytes.assign(begin, begin + (text.size() + 1U) * sizeof(wchar_t));
+    return value;
+}
+
+// .reg files preserve the exact previous type, bytes and missing-value state.
+// Import only the specific per-repair snapshot after reviewing intervening changes.
+void AppendRegistryBackup(std::wostringstream& out, const wchar_t* key,
+                          const wchar_t* name, const RegistryRepairValue& value) {
+    out << L"\r\n[HKEY_CURRENT_USER\\" << key << L"]\r\n\"" << name << L"\"=";
+    if (!value.present) { out << L"-\r\n"; return; }
+    out << L"hex(" << std::hex << value.type << L"):";
+    for (std::size_t i = 0; i < value.bytes.size(); ++i) {
+        if (i) out << L",";
+        if (i && i % 24 == 0) out << L"\\\r\n  ";
+        out << std::setw(2) << std::setfill(L'0') << static_cast<unsigned>(value.bytes[i]);
+    }
+    out << L"\r\n";
+}
+
+bool WriteRepairValue(const wchar_t* key, const wchar_t* name,
+                      const RegistryRepairValue& expected, const RegistryRepairValue& next) {
+    RegistryRepairValue current;
+    if (!ReadRepairValue(key, name, current) || !SameRepairValue(current, expected)) return false;
+    if (SameRepairValue(current, next)) return true;
+    HKEY handle = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &handle) != ERROR_SUCCESS) return false;
+    const LONG rc = RegSetValueExW(handle, name, 0, next.type, next.bytes.data(),
+                                  static_cast<DWORD>(next.bytes.size()));
+    RegCloseKey(handle);
+    return rc == ERROR_SUCCESS && ReadRepairValue(key, name, current) && SameRepairValue(current, next);
+}
+
+bool EnsureNoProxyEnvironment(Logger& logger, const fs::path& backup) {
+    RegistryRepairValue noProxy, overrideValue;
+    if (!ReadRepairValue(kEnvironmentKey, L"NO_PROXY", noProxy) ||
+        !ReadRepairValue(kInternetSettingsKey, L"ProxyOverride", overrideValue)) return false;
+    const auto previous = RepairValueText(noProxy);
+    const auto previousOverride = RepairValueText(overrideValue);
+    if (!previous || !previousOverride) return false;
+    // Do not overwrite a REG_EXPAND_SZ with expanded data or discard its original type.
+    auto base = *previous;
+    if (!noProxy.present) {
+        std::vector<wchar_t> env(32768);
+        SetLastError(ERROR_SUCCESS);
+        const DWORD n = GetEnvironmentVariableW(L"NO_PROXY", env.data(), static_cast<DWORD>(env.size()));
+        if (n >= env.size() || (!n && GetLastError() != ERROR_SUCCESS &&
+                               GetLastError() != ERROR_ENVVAR_NOT_FOUND)) return false;
+        if (n) base.assign(env.data(), n);
+    }
+    const auto updated = EnsureNoProxyBypassList(base);
+    const auto next = RepairTextValue(updated, noProxy.present ? noProxy.type : REG_SZ);
+    const auto nextOverride = overrideValue.present
+        ? RepairTextValue(EnsureInternetProxyOverrideList(*previousOverride), overrideValue.type)
+        : overrideValue;
+    if (SameRepairValue(noProxy, next) && SameRepairValue(overrideValue, nextOverride)) {
+        return SetEnvironmentVariableW(L"NO_PROXY", updated.c_str()) != FALSE;
+    }
+    std::wostringstream reg;
+    reg << L"\xFEFF" L"Windows Registry Editor Version 5.00\r\n";
+    AppendRegistryBackup(reg, kEnvironmentKey, L"NO_PROXY", noProxy);
+    AppendRegistryBackup(reg, kInternetSettingsKey, L"ProxyOverride", overrideValue);
+    const auto snapshot = reg.str();
+    static_assert(sizeof(wchar_t) == 2, "Windows UTF-16 registry export");
+    if (!WriteNewVerified(backup / L"proxy-before.reg",
+            std::string(reinterpret_cast<const char*>(snapshot.data()), snapshot.size() * sizeof(wchar_t))))
+        return false;
+    if (IsGameProcessRunningNow()) return false;
+    // Windows environment variable names and registry value names are case-insensitive.
+    // Check each result, do not claim the pair is a single atomic transaction.
+    if (!WriteRepairValue(kEnvironmentKey, L"NO_PROXY", noProxy, next)) return false;
+    if (overrideValue.present && !WriteRepairValue(kInternetSettingsKey, L"ProxyOverride", overrideValue, nextOverride))
+        return false;
+    if (!SetEnvironmentVariableW(L"NO_PROXY", updated.c_str())) return false;
+    logger.Event("network_no_proxy_ensured", "\"verified\":true");
+    return true;
+}
+
+bool RepairUserOptionsAutoModDownload(Logger& logger, const fs::path& root, const fs::path& backup) {
+    const auto path = root / L"UserOptions.txt";
+    const auto original = ReadRawRepairFile(path);
+    if (!original) return false;
+    std::string content = *original;
+    const std::string bom = "\xEF\xBB\xBF";
+    const bool hasBom = content.compare(0, bom.size(), bom) == 0;
+    if (hasBom) content.erase(0, bom.size());
+    // Reject NUL/UTF-16/binary input; the existing parser expects text.
+    if (content.find('\0') != std::string::npos) return false;
+    bool modified = false;
+    const auto edited = EnsureAutoModDownloadEnabled(content, modified);
+    if (!modified) return true;
+    const auto updated = hasBom ? bom + edited : edited;
+    const auto prior = backup / L"UserOptions.txt";
+    const auto staged = backup / L"UserOptions.new";
+    const auto actual = backup / L"UserOptions.replaced.txt";
+    if (!WriteNewVerified(prior, *original) || !WriteNewVerified(staged, updated)) return false;
+    if (IsGameProcessRunningNow() || ReadRawRepairFile(path) != original) return false;
+    // Atomic replacement preserves the actual displaced file as a second backup.
+    if (!ReplaceFileW(path.c_str(), staged.c_str(), actual.c_str(), 0, nullptr, nullptr)) return false;
+    if (ReadRawRepairFile(path) != std::optional<std::string>(updated) || ReadRawRepairFile(actual) != original)
+        return false;
+    logger.Event("user_options_automoddownload_ok", "\"changed\":true,\"verified\":true");
+    return true;
+}
+
+// Same-volume moves retain the actual original files, including SQLite sidecars.
+// No recursive delete, copy-then-delete, overwrite or fallback to cross-volume copy.
+bool CleanModDatabaseAndCache(Logger& logger, const fs::path& root, const fs::path& backup) {
+    const wchar_t* names[] = {L"Mods.sqlite", L"Mods.sqlite-wal", L"Mods.sqlite-shm", L"Mods.sqlite-journal", L"Cache"};
+    struct MoveItem { fs::path from; fs::path to; DWORD attrs; };
+    std::vector<MoveItem> plan;
+    for (const auto* name : names) {
+        const auto from = root / name;
+        const DWORD attrs = GetFileAttributesW(from.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            if (GetLastError() == ERROR_FILE_NOT_FOUND) continue;
+            return false;
+        }
+        const bool dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) || dir != (std::wstring_view(name) == L"Cache")) return false;
+        plan.push_back({from, backup / name, attrs});
+    }
+    for (const auto& item : plan) {
+        if (IsGameProcessRunningNow() || !PlainDirectoryChain(root) || !PlainDirectoryChain(backup)) return false;
+        const DWORD current = GetFileAttributesW(item.from.c_str());
+        if (current == INVALID_FILE_ATTRIBUTES || current != item.attrs) return false;
+        ScopedHandle original(CreateFileW(item.from.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        BY_HANDLE_FILE_INFORMATION before{};
+        if (!original.Valid() || !GetFileInformationByHandle(original.Get(), &before) ||
+            (before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        if (!MoveFileExW(item.from.c_str(), item.to.c_str(), MOVEFILE_WRITE_THROUGH)) return false;
+        ScopedHandle moved(CreateFileW(item.to.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        BY_HANDLE_FILE_INFORMATION after{};
+        if (!moved.Valid() || !GetFileInformationByHandle(moved.Get(), &after) ||
+            (after.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            before.dwVolumeSerialNumber != after.dwVolumeSerialNumber ||
+            before.nFileIndexHigh != after.nFileIndexHigh || before.nFileIndexLow != after.nFileIndexLow ||
+            ((after.dwFileAttributes ^ before.dwFileAttributes) & FILE_ATTRIBUTE_DIRECTORY)) return false;
+        if (GetFileAttributesW(item.from.c_str()) != INVALID_FILE_ATTRIBUTES ||
+            GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+    }
+    logger.Event("mod_cache_moved_to_backup", "\"verified\":true");
+    return true;
+}
+
+// PowerShell -EncodedCommand expects UTF-16LE. The script is a fixed literal,
+// not a user-supplied command or an executable in a writable application directory.
+std::wstring EncodePowerShell(std::wstring_view script) {
+    static_assert(sizeof(wchar_t) == 2, "Windows UTF-16 command");
+    constexpr wchar_t alphabet[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const auto* bytes = reinterpret_cast<const unsigned char*>(script.data());
+    const std::size_t size = script.size() * sizeof(wchar_t);
+    std::wstring result;
+    for (std::size_t i = 0; i < size; i += 3) {
+        const unsigned a = bytes[i];
+        const unsigned b = i + 1 < size ? bytes[i + 1] : 0;
+        const unsigned c = i + 2 < size ? bytes[i + 2] : 0;
+        result += alphabet[a >> 2];
+        result += alphabet[((a & 3) << 4) | (b >> 4)];
+        result += i + 1 < size ? alphabet[((b & 15) << 2) | (c >> 6)] : L'=';
+        result += i + 2 < size ? alphabet[c & 63] : L'=';
+    }
+    return result;
+}
+
+// Only explicitly tool-marked, single-host 2K/Firaxis mappings are eligible.
+// Never infer that a DNS server, VPN adapter or route is stale from its name/IP.
+// DNS, DoH and routes are deliberately left untouched pending explicit review.
+bool RunElevated2KNetworkOptimization(Logger& logger, std::wstring& detail) {
+    constexpr wchar_t script[] = LR"PS(
+$ErrorActionPreference = 'Stop'
+$lock = $null
+$held = $false
+try {
+    $lock = [Threading.Mutex]::new($false,'Local\Civ6Fix-HostsRepair-v1')
+    $held = $lock.WaitOne(0)
+    if (-not $held) { throw 'another hosts repair is running' }
+    $hp = [IO.Path]::Combine([Environment]::SystemDirectory,'drivers\etc\hosts')
+    $p = [IO.FileInfo]::new($hp)
+    if (-not $p.Exists) { throw 'hosts missing' }
+    if (($p.Attributes -band [IO.FileAttributes]::Directory) -or ($p.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'unsafe hosts' }
+    $dir = $p.Directory
+    while ($null -ne $dir) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'unsafe directory' }
+        $dir = $dir.Parent
+    }
+    if ($p.Length -gt 1048576) { throw 'hosts too large' }
+    $raw = [IO.File]::ReadAllBytes($hp)
+    foreach ($byte in $raw) { if ($byte -gt 127 -or $byte -eq 0) { throw 'non-ASCII hosts; manual review required' } }
+    $text = [Text.Encoding]::ASCII.GetString($raw)
+    $pattern = '(?im)^[ \t]*[0-9a-f:.]+[ \t]+(?:[a-z0-9.-]+\.)?(?:2k\.com|2kcoretech\.online|firaxislive\.com)[ \t]+#[ \t]*Civ6_2K_Online_Fix[ \t]*(?:\r?\n|$)'
+    $next = [regex]::Replace($text,$pattern,'')
+    if ($next -ceq $text) { exit 10 }
+    $id = [Guid]::NewGuid().ToString('N')
+    $backup = $hp + '.Civ6Fix-' + $id + '.bak'
+    $staged = $hp + '.Civ6Fix-' + $id + '.new'
+    $actual = $hp + '.Civ6Fix-' + $id + '.replaced.bak'
+    function WriteNew([string]$path,[byte[]]$bytes) {
+        $f = [IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $f.Write($bytes,0,$bytes.Length); $f.Flush($true) } finally { $f.Dispose() }
+    }
+    function EqualBytes([byte[]]$a,[byte[]]$b) {
+        return ([Convert]::ToBase64String($a) -ceq [Convert]::ToBase64String($b))
+    }
+    $nextBytes = [Text.Encoding]::ASCII.GetBytes($next)
+    WriteNew $backup $raw
+    WriteNew $staged $nextBytes
+    if (-not (EqualBytes ([IO.File]::ReadAllBytes($backup)) $raw)) { throw 'backup mismatch' }
+    if (-not (EqualBytes ([IO.File]::ReadAllBytes($staged)) $nextBytes)) { throw 'staging mismatch' }
+    if (-not (EqualBytes ([IO.File]::ReadAllBytes($hp)) $raw)) { throw 'hosts changed' }
+    [IO.File]::Replace($staged,$hp,$actual,$false)
+    if (-not (EqualBytes ([IO.File]::ReadAllBytes($actual)) $raw)) { throw 'displaced hosts mismatch; retain backups' }
+    if (-not (EqualBytes ([IO.File]::ReadAllBytes($hp)) $nextBytes)) { throw 'hosts verify failed' }
+    & ([IO.Path]::Combine([Environment]::SystemDirectory,'ipconfig.exe')) /flushdns
+    if ($LASTEXITCODE -ne 0) { throw 'DNS cache flush failed' }
+    exit 0
+} catch { exit 1 } finally {
+    if ($held) { $lock.ReleaseMutex() }
+    if ($null -ne $lock) { $lock.Dispose() }
+}
+)PS";
+    wchar_t system[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!length || length >= MAX_PATH) { detail = L"无法定位系统 PowerShell"; return false; }
+    const auto exe = fs::path(system) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+    const std::wstring args = L"-NoProfile -NonInteractive -EncodedCommand " + EncodePowerShell(script);
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
     sei.lpVerb = L"runas";
-    sei.lpFile = L"powershell.exe";
-    sei.lpParameters = psCommand;
+    sei.lpFile = exe.c_str();
+    sei.lpDirectory = system;
+    sei.lpParameters = args.c_str();
     sei.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&sei)) {
-        logger.Event("elevated_network_opt_failed",
-                     "\"win32\":" + std::to_string(GetLastError()));
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        logger.Event("elevated_network_opt_failed", "\"win32\":" + std::to_string(GetLastError()));
+        detail = L"未获授权或启动失败";
         return false;
     }
-    if (sei.hProcess != nullptr) {
-        WaitForSingleObject(sei.hProcess, 15000);
-        CloseHandle(sei.hProcess);
+    ScopedHandle process(sei.hProcess);
+    DWORD code = STILL_ACTIVE;
+    const DWORD wait = WaitForSingleObject(process.Get(), 60000);
+    if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(process.Get(), &code)) {
+        logger.Event("elevated_network_opt_unconfirmed");
+        detail = L"管理员进程结果未知，可能仍在运行；请勿重复操作并检查 hosts 备份";
+        return false;
     }
-    logger.Event("elevated_network_opt_completed");
+    if (code != 0 && code != 10) {
+        logger.Event("elevated_network_opt_failed", "\"exit_code\":" + std::to_string(code));
+        detail = L"hosts 修复未获确认；保留现有备份并人工检查";
+        return false;
+    }
+    detail = code == 10 ? L"没有符合工具标记的 hosts 记录" : L"已验证工具标记的 hosts 清理及备份";
+    logger.Event("elevated_network_opt_completed", "\"exit_code\":" + std::to_string(code));
     return true;
 }
 
@@ -1762,30 +1982,66 @@ bool RunElevated2KNetworkOptimization(Logger& logger) {
 bool RepairNetworkAndMods(Logger& logger, bool resetModCache,
                           bool elevateNetworkOptimization,
                           std::wstring& summary) {
-    const bool noProxyOk = EnsureNoProxyEnvironment(logger);
-    const bool autoModOk = RepairUserOptionsAutoModDownload(logger);
-    bool cacheOk = true;
-    if (resetModCache) {
-        cacheOk = CleanModDatabaseAndCache(logger);
+    // Serialize explicit and opt-in automatic repair for this user session.
+    ScopedHandle mutex(CreateMutexW(nullptr, FALSE, L"Local\\Civ6Fix-ConfigurationRepair-v1"));
+    if (!mutex.Valid()) { summary = L"无法建立配置修复锁"; return false; }
+    const DWORD wait = WaitForSingleObject(mutex.Get(), 0);
+    if (wait == WAIT_ABANDONED) {
+        ReleaseMutex(mutex.Get());
+        summary = L"前次配置修复异常终止；请人工检查备份";
+        return false;
     }
-    bool netOptOk = true;
+    if (wait != WAIT_OBJECT_0) { summary = L"已有配置修复正在运行"; return false; }
+    struct ReleaseLock { HANDLE h; ~ReleaseLock() { ReleaseMutex(h); } } lock{mutex.Get()};
+    const auto root = Civ6AppDataRoot();
+    if (IsGameProcessRunningNow() || !PlainDirectoryChain(root)) {
+        summary = L"游戏仍在运行、无法确认进程状态或用户数据目录不安全；未修改";
+        return false;
+    }
+    const auto backup = NewRepairBackup(root);
+    if (backup.empty()) { summary = L"无法创建独立备份目录；未修改配置"; return false; }
+    logger.Event("configuration_repair_backup", "\"path\":\"" + JsonEscape(Utf8(backup.wstring())) + "\"");
+    const std::string restore = "Close Civilization VI and stop the guardian before restoration.\r\n"
+        "Review intervening changes. Back up newly created files separately.\r\n"
+        "proxy-before.reg restores exact previous targeted HKCU values, including absence.\r\n"
+        "UserOptions.replaced.txt is the displaced original; UserOptions.txt is the verified earlier snapshot.\r\n"
+        "Move backed-up Mods.sqlite, sidecars and Cache to their original names in the parent directory.\r\n"
+        "Never overwrite new data automatically. Hosts backups are beside the system hosts file.\r\n"
+        "Operations are not one transaction; some may have completed before a failure.\r\n";
+    if (!WriteNewVerified(backup / L"RESTORE.txt", restore)) {
+        summary = L"无法写入恢复说明；未修改配置"; return false;
+    }
+    std::wstring netDetail;
     if (elevateNetworkOptimization) {
-        netOptOk = RunElevated2KNetworkOptimization(logger);
+        if (!RunElevated2KNetworkOptimization(logger, netDetail)) {
+            summary = netDetail + L"；未继续用户配置/缓存修复；备份目录：" + backup.wstring();
+            return false;
+        }
     }
+    if (IsGameProcessRunningNow() || !PlainDirectoryChain(root) || !PlainDirectoryChain(backup)) {
+        summary = L"游戏或目录状态变化；停止后续操作；备份：" + backup.wstring(); return false;
+    }
+    const bool noProxyOk = EnsureNoProxyEnvironment(logger, backup);
+    const bool autoModOk = noProxyOk && !IsGameProcessRunningNow() &&
+        PlainDirectoryChain(root) && PlainDirectoryChain(backup) &&
+        RepairUserOptionsAutoModDownload(logger, root, backup);
+    const bool cacheOk = autoModOk && (!resetModCache || CleanModDatabaseAndCache(logger, root, backup));
     std::wostringstream out;
-    out << L"2K 代理白名单(NO_PROXY)：" << (noProxyOk ? L"已修复" : L"仅当前会话")
-        << L"；模组自动下载(AutoModDownload=1)："
-        << (autoModOk ? L"已启用" : L"未找到配置文件");
-    if (resetModCache) {
-        out << L"；模组索引库(Mods.sqlite & Cache)："
-            << (cacheOk ? L"已备份并重置" : L"游戏运行中已跳过");
-    }
-    if (elevateNetworkOptimization) {
-        out << L"；清理陈旧 hosts 死链与虚拟网卡 DNS 修复："
-            << (netOptOk ? L"已完成" : L"未授权或跳过");
-    }
+    out << L"代理设置：" << (noProxyOk ? L"已验证" : L"失败或不确定")
+        << L"；AutoModDownload：" << (autoModOk ? L"已验证" : L"失败或跳过");
+    if (resetModCache) out << L"；模组缓存：" << (cacheOk ? L"已移入备份目录" : L"失败或跳过");
+    if (elevateNetworkOptimization) out << L"；" << netDetail << L"；DNS/DoH/路由未修改";
+    out << L"；备份：" << backup.wstring();
     summary = out.str();
-    return noProxyOk && cacheOk && netOptOk;
+    return noProxyOk && autoModOk && cacheOk;
+}
+
+bool Win32FixPlatform::ConfigureUserEnvironment(std::wstring& detail) {
+    // Candidates must never acquire configuration side effects through observation.
+    const bool verified = std::any_of(impl_->builds.begin(), impl_->builds.end(),
+        [](const auto& build) { return build.profile && build.profile->supportState == SupportState::Verified; });
+    if (!verified) return true;
+    return RepairNetworkAndMods(impl_->logger, false, false, detail);
 }
 
 bool IsGameProcessRunning() {
@@ -1878,6 +2134,16 @@ std::filesystem::path SettingsIniPath() {
 }
 
 }  // namespace
+
+bool ReadAutomaticUserRepairPreference() {
+    const auto ini = SettingsIniPath();
+    return !ini.empty() && GetPrivateProfileIntW(L"network", L"automatic_user_repair", 0, ini.c_str()) == 1;
+}
+
+bool ReadAutomaticUpdateCheckPreference() {
+    const auto ini = SettingsIniPath();
+    return !ini.empty() && GetPrivateProfileIntW(L"privacy", L"automatic_update_check", 0, ini.c_str()) == 1;
+}
 
 bool ReadContinuousGuardianPreference(bool defaultValue) {
     const std::filesystem::path ini = SettingsIniPath();

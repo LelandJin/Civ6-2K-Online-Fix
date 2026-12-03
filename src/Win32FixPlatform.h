@@ -17,6 +17,7 @@ public:
     Win32FixPlatform& operator=(const Win32FixPlatform&) = delete;
 
     PreparationResult Prepare() override;
+    bool ConfigureUserEnvironment(std::wstring& detail) override;
     bool LaunchViaSteam(std::wstring& detail) override;
     TargetScanResult ScanForTarget() override;
     RuntimeValidationResult ValidateRuntime(
@@ -46,6 +47,8 @@ bool RepairNetworkAndMods(Logger& logger, bool resetModCache,
 bool IsGameProcessRunning();
 bool IsAutoStartDaemonEnabled();
 bool SetAutoStartDaemonEnabled(bool enable, Logger& logger);
+bool ReadAutomaticUserRepairPreference();
+bool ReadAutomaticUpdateCheckPreference();
 bool ReadContinuousGuardianPreference(bool defaultValue);
 bool WriteContinuousGuardianPreference(bool enabled, Logger& logger);
 

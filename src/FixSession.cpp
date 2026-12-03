@@ -112,6 +112,15 @@ SessionResult FixSession::Run() {
         return Finish(SessionResult::CancelledBeforeWrite);
     }
 
+    if (options_.automaticUserRepair) {
+        std::wstring detail;
+        if (!platform_.ConfigureUserEnvironment(detail)) {
+            return Finish(SessionResult::UserConfigurationRepairFailedNoWrite, nullptr, nullptr,
+                          std::move(detail));
+        }
+        if (cancelledBeforeWrite()) return Finish(SessionResult::CancelledBeforeWrite);
+    }
+
     // This transition is deliberately published before Steam can be invoked. UI guidance
     // is observational and can never gate target detection.
     Publish(SessionPhase::Listening);
