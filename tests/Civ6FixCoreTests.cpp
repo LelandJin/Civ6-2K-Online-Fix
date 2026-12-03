@@ -72,6 +72,11 @@ public:
         return {civ6fix::PreparationOutcome::Ready, L""};
     }
 
+    bool ConfigureUserEnvironment(std::wstring&) override {
+        ++configurationCalls;
+        return configurationOk;
+    }
+
     bool LaunchViaSteam(std::wstring&) override {
         order_.push_back("launch");
         return true;
@@ -133,6 +138,8 @@ public:
     civ6fix::TargetRunState targetRunState = civ6fix::TargetRunState::Exited;
     civ6fix::HookCleanupOutcome cleanupOutcome =
         civ6fix::HookCleanupOutcome::TargetExited;
+    bool configurationOk = false;
+    int configurationCalls = 0;
     int validationCalls = 0;
     int installCalls = 0;
     int restoreCalls = 0;
@@ -716,6 +723,27 @@ int main() {
     TestFailureBoundaries(tests);
     TestDetailedDiagnostics(tests);
     TestSessionReview(tests);
+    {
+        std::vector<std::string> order;
+        ListenerOrderPlatform platform(order);
+        SilentObserver observer;
+        civ6fix::SessionOptions options;
+        options.launchViaSteam = true;
+        options.automaticUserRepair = true;
+        civ6fix::FixSession session(platform, observer, options);
+        tests.Expect(session.Run() == civ6fix::SessionResult::UserConfigurationRepairFailedNoWrite &&
+                     platform.configurationCalls == 1 && platform.validationCalls == 0 &&
+                     platform.installCalls == 0 && order.empty(),
+                     "configuration failure aborts before Steam or Guard");
+    }
+    {
+        std::vector<std::string> order;
+        ListenerOrderPlatform platform(order);
+        SilentObserver observer;
+        civ6fix::FixSession session(platform, observer);
+        session.Run();
+        tests.Expect(platform.configurationCalls == 0, "default session never requests configuration writes");
+    }
     TestDiscoveryAndPresentation(tests);
     std::vector<std::string> startupOrder;
     ListenerOrderObserver listenerObserver(startupOrder);

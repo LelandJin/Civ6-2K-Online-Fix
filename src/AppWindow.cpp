@@ -109,6 +109,7 @@ const char* ResultName(SessionResult result) {
     case SessionResult::UnsupportedBuildNoWrite:
         return "unsupported_build_no_write";
     case SessionResult::HashFailedNoWrite: return "hash_failed_no_write";
+    case SessionResult::UserConfigurationRepairFailedNoWrite: return "user_configuration_repair_failed_no_write";
     case SessionResult::SteamLaunchFailedNoWrite:
         return "steam_launch_failed_no_write";
     case SessionResult::TargetWaitTimedOutNoWrite:
@@ -246,7 +247,7 @@ public:
                 ",\"win32\":" + std::to_string(GetLastError()));
         if(!CompleteUpdateHandoff()){DestroyWindow(window_);return false;}
         StartSession();
-        BeginUpdateCheck(false);
+        if (ReadAutomaticUpdateCheckPreference()) BeginUpdateCheck(false);
         return true;
     }
 
@@ -611,12 +612,20 @@ private:
             }
             break;
         case kRepairNetModsId: {
+            if (continuousGuardian_ || workerRunning_ || updates_.Busy() || updateReady_ || updates_.Applying()) {
+                MessageBoxW(window_, L"请先关闭持续守护，并结束当前监测或更新再修复配置。", kWindowTitle, MB_OK | MB_ICONWARNING);
+                break;
+            }
+            if (MessageBoxW(window_, L"将请求管理员授权，清理明确由工具标记的 hosts 记录，并备份/修改用户代理、游戏配置及模组缓存。不会重置 DNS/DoH/路由。操作并非全局事务。确认继续？", kWindowTitle,
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) break;
             logger_.Event("window_repair_net_mods_clicked");
             EnableWindow(repairButton_, FALSE);
-            SetWindowTextW(safety_, L"正在清理陈旧 hosts 死链、修复失效 DoH / 虚拟网卡 DNS、代理白名单与模组缓存…");
+            SetWindowTextW(safety_, L"正在备份并执行限定范围的配置修复…");
             std::wstring repairSummary;
-            RepairNetworkAndMods(logger_, true, true, repairSummary);
+            const bool repaired = RepairNetworkAndMods(logger_, true, true, repairSummary);
             SetWindowTextW(safety_, repairSummary.c_str());
+            MessageBoxW(window_, repairSummary.c_str(), kWindowTitle,
+                        MB_OK | (repaired ? MB_ICONINFORMATION : MB_ICONWARNING));
             EnableWindow(repairButton_, TRUE);
             break;
         }
