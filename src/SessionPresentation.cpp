@@ -46,6 +46,7 @@ const wchar_t* ResultCode(SessionResult result) noexcept {
     RESULT_CODE(CancelledOwnershipUnreadable); RESULT_CODE(CancelledRestoreUnconfirmed);
     RESULT_CODE(ProcessScanFailedNoWrite); RESULT_CODE(InstallationNotFoundNoWrite);
     RESULT_CODE(UnsupportedBuildNoWrite); RESULT_CODE(HashFailedNoWrite);
+    RESULT_CODE(UserConfigurationRepairFailedNoWrite);
     RESULT_CODE(SteamLaunchFailedNoWrite); RESULT_CODE(TargetWaitTimedOutNoWrite);
     RESULT_CODE(RuntimeMismatchNoWrite); RESULT_CODE(GuardInstallFailed);
     RESULT_CODE(GuardInstallFailedNoHookProtectionUncertain);
@@ -287,6 +288,10 @@ SessionPresentation PresentSessionResult(SessionResult result) {
         return {L"无法校验游戏文件",
                 L"未能建立可靠的 SHA-256 与文件身份，因此没有启动或写入。",
                 PresentationTone::Error, true, true};
+    case SessionResult::UserConfigurationRepairFailedNoWrite:
+        return {L"用户配置修复未获确认",
+                L"已停止后续游戏操作。请检查本机备份及日志；没有写入游戏进程。",
+                PresentationTone::Error, true, false};
     case SessionResult::SteamLaunchFailedNoWrite:
         return {L"Steam 启动请求失败",
                 L"监听已建立，但 Steam 没有接受启动请求；没有写入任何游戏进程。",

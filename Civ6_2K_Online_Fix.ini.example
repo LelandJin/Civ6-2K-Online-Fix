@@ -4,3 +4,16 @@
 ;     this does not guarantee DX11 or DX12
 [launch]
 auto_launch_steam=0
+
+[guardian]
+; Ordinary GUI only; --daemon starts with continuous guarding enabled.
+continuous=1
+
+[network]
+; Explicit opt-in to user-level proxy/AutoModDownload writes after preflight.
+; Writes have independent backups; not a global transaction.
+automatic_user_repair=0
+
+[privacy]
+; Manual update checks still work when disabled.
+automatic_update_check=0
