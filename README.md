@@ -16,7 +16,7 @@
 **2.3.1** 已适配 Windows Steam 版《文明 VI》`1.0.12.74`、`1.0.12.72` 与 `1.0.12.68` 的 DX11 和 DX12，针对游戏重启及 Steam 重启桩（`SteamAPI_RestartAppIfNecessary`）导致漏挂的问题提供安全重试机制：
 - **持续守护、登录自启与系统托盘**：持续守护默认开启，符合白名单的会话结果在游戏退出后重新监听；关窗可能隐藏到托盘。登录自启由用户明确开启，GUI 开启时也会开启持续守护。关闭自启不等于停止当前实例。
 - 默认预检只读用户配置；可通过 INI 显式启用用户级代理绕行和 AutoModDownload 修复。
-- 「网络/模组修复」或 `--repair-net-mods` 为显式操作，仅清理明确由工具标记的 hosts 记录，备份修改代理和游戏配置，并移动原始模组数据库及 Cache 到独立备份目录。不会批量重置 DNS、DoH、虚拟网卡或路由；不提供全局事务回滚。
+- 「网络/模组修复」或 `--repair-net-mods` 为显式操作，仅清理明确由工具标记的 hosts 记录，备份修改游戏配置，并移动原始模组数据库及 Cache 到独立备份目录；`NO_PROXY` 绕行仅在当前进程内生效，不再持久化写入 Windows 注册表（`HKCU\Environment` / `ProxyOverride`）。不会批量重置 DNS、DoH、虚拟网卡或路由；不提供全局事务回滚。
 
 | 渲染器 | 状态 | 工具行为 |
 | --- | --- | --- |
@@ -88,7 +88,7 @@ Civ6_2K_Online_Fix.exe --self-test          纯离线自检
 
 - `--diagnose`、`--observe-candidate` 的安装和构建预检不写入用户网络/模组配置；仍会记录本地日志。
 - 普通 GUI/命令行默认不自动修改代理或 `UserOptions.txt`。如确有需要，可在同名 INI 显式设置 `[network] automatic_user_repair=1`。该选项在普通修复预检成功后尝试修改用户级配置；失败会停止会话，不启动或写入游戏进程。
-- 显式网络/模组修复合并 `NO_PROXY` 和已存在的 `ProxyOverride`，并修改 `UserOptions.txt` 的 `AutoModDownload`。代理绕行含 2K/FiraxisLive、Epic Games、AWS Track 及本地/私有地址等规则，可能影响其他应用；不会创建原本不存在的 `ProxyOverride`。
+- 显式网络/模组修复仅在当前进程内存中合并 `NO_PROXY`（不写入 `HKCU\Environment` 或 `ProxyOverride` 注册表），并修改 `UserOptions.txt` 的 `AutoModDownload`。
 - `--watch-only` 表示不主动启动 Steam，不代表禁用游戏进程修复；自动用户配置仍由 INI 选项决定。
 
 ### 显式修复范围与备份恢复
@@ -96,7 +96,7 @@ Civ6_2K_Online_Fix.exe --self-test          纯离线自检
 - 点击 GUI「网络/模组修复」确认后或显式执行 `--repair-net-mods`，才进行系统级 hosts 修复和模组缓存归档。GUI 须先关闭持续守护并结束监测；CLI 须先退出已有实例。游戏运行或进程状态不可靠时拒绝执行。
 - 管理员操作只处理明确以 `Civ6_2K_Online_Fix` 标记、符合限定域名和单主机记录格式的 hosts 行。不批量修改 DNS/DoH、VPN 网卡、默认路由或静态路由。无法证明归属的配置需人工审查。
 - hosts 操作使用系统 PowerShell，先验证独立备份和暂存内容，再原子替换并回读；管理员授权失败、退出码异常或等待结果不确定时不继续用户级修复。
-- 每次用户级修复生成独立目录 `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI\Civ6Fix-backup-*`，内含 `RESTORE.txt`、必要时的 `proxy-before.reg` 和 `UserOptions` 原文件。数据库、SQLite sidecar 和 Cache 使用同卷移动保存原件，不递归删除，不覆盖旧备份。
+- 每次用户级修复生成独立目录 `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI\Civ6Fix-backup-*`，内含 `RESTORE.txt` 和 `UserOptions` 原文件。数据库、SQLite sidecar 和 Cache 使用同卷移动保存原件，不递归删除，不覆盖旧备份。
 - hosts 备份在系统 hosts 同目录，名称带 `Civ6Fix-` 和独立随机标识。备份及原始日志可能含敏感本机配置，请勿公开。
 - **不是全局事务**：操作之间可能出现部分成功；工具停止后续操作并保留备份，不自动覆盖中途新生成的文件。恢复前先关闭游戏与守护、审查差异并另存当前状态，再按 `RESTORE.txt` 恢复必要项目。不能确认恢复时请人工处理。
 

@@ -10,7 +10,7 @@ auto_launch_steam=0
 continuous=1
 
 [network]
-; Explicit opt-in to user-level proxy/AutoModDownload writes after preflight.
+; Explicit opt-in to user-level AutoModDownload repair after preflight (NO_PROXY stays process-local, never persisted to registry).
 ; Writes have independent backups; not a global transaction.
 automatic_user_repair=0
 

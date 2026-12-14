@@ -1594,9 +1594,6 @@ bool IsGameProcessRunningNow() {
 
 // Review draft: helpers are inside Win32FixPlatform.cpp's unnamed namespace.
 namespace fs = std::filesystem;
-constexpr wchar_t kEnvironmentKey[] = L"Environment";
-constexpr wchar_t kInternetSettingsKey[] =
-    L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 
 bool PlainDirectoryChain(fs::path path) {
     if (path.empty() || !path.is_absolute()) return false;
@@ -1673,124 +1670,20 @@ std::optional<std::string> ReadRawRepairFile(const fs::path& path) {
     return data;
 }
 
-struct RegistryRepairValue {
-    bool present = false;
-    DWORD type = REG_SZ;
-    std::vector<BYTE> bytes;
-};
-
-bool ReadRepairValue(const wchar_t* subkey, const wchar_t* name, RegistryRepairValue& result) {
-    result = {};
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
-        return false; // Do not create or guess the state of a missing/inaccessible key.
-    DWORD size = 0;
-    LONG rc = RegQueryValueExW(key, name, nullptr, &result.type, nullptr, &size);
-    if (rc == ERROR_FILE_NOT_FOUND) { RegCloseKey(key); return true; }
-    if (rc != ERROR_SUCCESS || size > 65536U) { RegCloseKey(key); return false; }
-    result.bytes.resize(size);
-    DWORD readSize = size;
-    rc = RegQueryValueExW(key, name, nullptr, &result.type, result.bytes.data(), &readSize);
-    RegCloseKey(key);
-    if (rc != ERROR_SUCCESS || readSize != size) return false;
-    result.present = true;
-    return true;
-}
-
-bool SameRepairValue(const RegistryRepairValue& a, const RegistryRepairValue& b) {
-    return a.present == b.present && (!a.present || (a.type == b.type && a.bytes == b.bytes));
-}
-
-std::optional<std::wstring> RepairValueText(const RegistryRepairValue& value) {
-    if (!value.present) return std::wstring{};
-    if ((value.type != REG_SZ && value.type != REG_EXPAND_SZ) ||
-        value.bytes.size() < sizeof(wchar_t) || value.bytes.size() % sizeof(wchar_t)) return std::nullopt;
-    std::wstring text(value.bytes.size() / sizeof(wchar_t), L'\0');
-    std::memcpy(text.data(), value.bytes.data(), value.bytes.size());
-    if (text.back() != L'\0' || text.find(L'\0') != text.size() - 1) return std::nullopt;
-    text.pop_back();
-    return text;
-}
-
-RegistryRepairValue RepairTextValue(const std::wstring& text, DWORD type) {
-    RegistryRepairValue value;
-    value.present = true;
-    value.type = type;
-    const auto* begin = reinterpret_cast<const BYTE*>(text.c_str());
-    value.bytes.assign(begin, begin + (text.size() + 1U) * sizeof(wchar_t));
-    return value;
-}
-
-// .reg files preserve the exact previous type, bytes and missing-value state.
-// Import only the specific per-repair snapshot after reviewing intervening changes.
-void AppendRegistryBackup(std::wostringstream& out, const wchar_t* key,
-                          const wchar_t* name, const RegistryRepairValue& value) {
-    out << L"\r\n[HKEY_CURRENT_USER\\" << key << L"]\r\n\"" << name << L"\"=";
-    if (!value.present) { out << L"-\r\n"; return; }
-    out << L"hex(" << std::hex << value.type << L"):";
-    for (std::size_t i = 0; i < value.bytes.size(); ++i) {
-        if (i) out << L",";
-        if (i && i % 24 == 0) out << L"\\\r\n  ";
-        out << std::setw(2) << std::setfill(L'0') << static_cast<unsigned>(value.bytes[i]);
+bool EnsureNoProxyEnvironment(Logger& logger) {
+    // Keep NO_PROXY strictly process-local; never persist proxy settings to HKCU registry.
+    std::vector<wchar_t> env(32768);
+    SetLastError(ERROR_SUCCESS);
+    const DWORD n = GetEnvironmentVariableW(L"NO_PROXY", env.data(), static_cast<DWORD>(env.size()));
+    if (n >= env.size() ||
+        (!n && GetLastError() != ERROR_SUCCESS && GetLastError() != ERROR_ENVVAR_NOT_FOUND)) {
+        return false;
     }
-    out << L"\r\n";
-}
-
-bool WriteRepairValue(const wchar_t* key, const wchar_t* name,
-                      const RegistryRepairValue& expected, const RegistryRepairValue& next) {
-    RegistryRepairValue current;
-    if (!ReadRepairValue(key, name, current) || !SameRepairValue(current, expected)) return false;
-    if (SameRepairValue(current, next)) return true;
-    HKEY handle = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &handle) != ERROR_SUCCESS) return false;
-    const LONG rc = RegSetValueExW(handle, name, 0, next.type, next.bytes.data(),
-                                  static_cast<DWORD>(next.bytes.size()));
-    RegCloseKey(handle);
-    return rc == ERROR_SUCCESS && ReadRepairValue(key, name, current) && SameRepairValue(current, next);
-}
-
-bool EnsureNoProxyEnvironment(Logger& logger, const fs::path& backup) {
-    RegistryRepairValue noProxy, overrideValue;
-    if (!ReadRepairValue(kEnvironmentKey, L"NO_PROXY", noProxy) ||
-        !ReadRepairValue(kInternetSettingsKey, L"ProxyOverride", overrideValue)) return false;
-    const auto previous = RepairValueText(noProxy);
-    const auto previousOverride = RepairValueText(overrideValue);
-    if (!previous || !previousOverride) return false;
-    // Do not overwrite a REG_EXPAND_SZ with expanded data or discard its original type.
-    auto base = *previous;
-    if (!noProxy.present) {
-        std::vector<wchar_t> env(32768);
-        SetLastError(ERROR_SUCCESS);
-        const DWORD n = GetEnvironmentVariableW(L"NO_PROXY", env.data(), static_cast<DWORD>(env.size()));
-        if (n >= env.size() || (!n && GetLastError() != ERROR_SUCCESS &&
-                               GetLastError() != ERROR_ENVVAR_NOT_FOUND)) return false;
-        if (n) base.assign(env.data(), n);
-    }
+    std::wstring base;
+    if (n) base.assign(env.data(), n);
     const auto updated = EnsureNoProxyBypassList(base);
-    const auto next = RepairTextValue(updated, noProxy.present ? noProxy.type : REG_SZ);
-    const auto nextOverride = overrideValue.present
-        ? RepairTextValue(EnsureInternetProxyOverrideList(*previousOverride), overrideValue.type)
-        : overrideValue;
-    if (SameRepairValue(noProxy, next) && SameRepairValue(overrideValue, nextOverride)) {
-        return SetEnvironmentVariableW(L"NO_PROXY", updated.c_str()) != FALSE;
-    }
-    std::wostringstream reg;
-    reg << L"\xFEFF" L"Windows Registry Editor Version 5.00\r\n";
-    AppendRegistryBackup(reg, kEnvironmentKey, L"NO_PROXY", noProxy);
-    AppendRegistryBackup(reg, kInternetSettingsKey, L"ProxyOverride", overrideValue);
-    const auto snapshot = reg.str();
-    static_assert(sizeof(wchar_t) == 2, "Windows UTF-16 registry export");
-    if (!WriteNewVerified(backup / L"proxy-before.reg",
-            std::string(reinterpret_cast<const char*>(snapshot.data()), snapshot.size() * sizeof(wchar_t))))
-        return false;
-    if (IsGameProcessRunningNow()) return false;
-    // Windows environment variable names and registry value names are case-insensitive.
-    // Check each result, do not claim the pair is a single atomic transaction.
-    if (!WriteRepairValue(kEnvironmentKey, L"NO_PROXY", noProxy, next)) return false;
-    if (overrideValue.present && !WriteRepairValue(kInternetSettingsKey, L"ProxyOverride", overrideValue, nextOverride))
-        return false;
     if (!SetEnvironmentVariableW(L"NO_PROXY", updated.c_str())) return false;
-    logger.Event("network_no_proxy_ensured", "\"verified\":true");
+    logger.Event("network_no_proxy_process_only", "\"registry_modified\":false");
     return true;
 }
 
@@ -2003,7 +1896,7 @@ bool RepairNetworkAndMods(Logger& logger, bool resetModCache,
     logger.Event("configuration_repair_backup", "\"path\":\"" + JsonEscape(Utf8(backup.wstring())) + "\"");
     const std::string restore = "Close Civilization VI and stop the guardian before restoration.\r\n"
         "Review intervening changes. Back up newly created files separately.\r\n"
-        "proxy-before.reg restores exact previous targeted HKCU values, including absence.\r\n"
+        "Proxy bypass is process-local only; HKCU Environment and Internet Settings registry keys are not modified.\r\n"
         "UserOptions.replaced.txt is the displaced original; UserOptions.txt is the verified earlier snapshot.\r\n"
         "Move backed-up Mods.sqlite, sidecars and Cache to their original names in the parent directory.\r\n"
         "Never overwrite new data automatically. Hosts backups are beside the system hosts file.\r\n"
@@ -2021,13 +1914,13 @@ bool RepairNetworkAndMods(Logger& logger, bool resetModCache,
     if (IsGameProcessRunningNow() || !PlainDirectoryChain(root) || !PlainDirectoryChain(backup)) {
         summary = L"游戏或目录状态变化；停止后续操作；备份：" + backup.wstring(); return false;
     }
-    const bool noProxyOk = EnsureNoProxyEnvironment(logger, backup);
+    const bool noProxyOk = EnsureNoProxyEnvironment(logger);
     const bool autoModOk = noProxyOk && !IsGameProcessRunningNow() &&
         PlainDirectoryChain(root) && PlainDirectoryChain(backup) &&
         RepairUserOptionsAutoModDownload(logger, root, backup);
     const bool cacheOk = autoModOk && (!resetModCache || CleanModDatabaseAndCache(logger, root, backup));
     std::wostringstream out;
-    out << L"代理设置：" << (noProxyOk ? L"已验证" : L"失败或不确定")
+    out << L"代理绕行：" << (noProxyOk ? L"仅当前进程（未写注册表）" : L"失败或不确定")
         << L"；AutoModDownload：" << (autoModOk ? L"已验证" : L"失败或跳过");
     if (resetModCache) out << L"；模组缓存：" << (cacheOk ? L"已移入备份目录" : L"失败或跳过");
     if (elevateNetworkOptimization) out << L"；" << netDetail << L"；DNS/DoH/路由未修改";

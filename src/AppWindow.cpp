@@ -616,7 +616,7 @@ private:
                 MessageBoxW(window_, L"请先关闭持续守护，并结束当前监测或更新再修复配置。", kWindowTitle, MB_OK | MB_ICONWARNING);
                 break;
             }
-            if (MessageBoxW(window_, L"将请求管理员授权，清理明确由工具标记的 hosts 记录，并备份/修改用户代理、游戏配置及模组缓存。不会重置 DNS/DoH/路由。操作并非全局事务。确认继续？", kWindowTitle,
+            if (MessageBoxW(window_, L"将请求管理员授权，清理明确由工具标记的 hosts 记录，并备份/修改游戏配置及模组缓存（代理绕行仅当前进程生效，不写入注册表）。不会重置 DNS/DoH/路由。操作并非全局事务。确认继续？", kWindowTitle,
                             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) break;
             logger_.Event("window_repair_net_mods_clicked");
             EnableWindow(repairButton_, FALSE);
