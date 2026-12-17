@@ -13,7 +13,7 @@
 
 ## 当前版本
 
-**2.3.1** 已适配 Windows Steam 版《文明 VI》`1.0.12.74`、`1.0.12.72` 与 `1.0.12.68` 的 DX11 和 DX12，针对游戏重启及 Steam 重启桩（`SteamAPI_RestartAppIfNecessary`）导致漏挂的问题提供安全重试机制：
+**2.3.2** 已适配 Windows Steam 版《文明 VI》`1.0.12.74`、`1.0.12.72` 与 `1.0.12.68` 的 DX11 和 DX12，针对游戏重启及 Steam 重启桩（`SteamAPI_RestartAppIfNecessary`）导致漏挂的问题提供安全重试机制：
 - **持续守护、登录自启与系统托盘**：持续守护默认开启，符合白名单的会话结果在游戏退出后重新监听；关窗可能隐藏到托盘。登录自启由用户明确开启，GUI 开启时也会开启持续守护。关闭自启不等于停止当前实例。
 - 默认预检只读用户配置；可通过 INI 显式启用用户级代理绕行和 AutoModDownload 修复。
 - 「网络/模组修复」或 `--repair-net-mods` 为显式操作，仅清理明确由工具标记的 hosts 记录，备份修改游戏配置，并移动原始模组数据库及 Cache 到独立备份目录；`NO_PROXY` 绕行仅在当前进程内生效，不再持久化写入 Windows 注册表（`HKCU\Environment` / `ProxyOverride`）。不会批量重置 DNS、DoH、虚拟网卡或路由；不提供全局事务回滚。
@@ -128,6 +128,6 @@ Civ6_2K_Online_Fix.exe --self-test          纯离线自检
 
 ## English summary
 
-Civ6 2K Online Fix is an unofficial Windows helper for a local OpenSSL `_Mtx_unlock` initialization failure and 2K/Mod network blockers in the Steam version of Civilization VI. Forked from and crediting **[yeeesy/Civ6-2K-Online-Fix](https://github.com/yeeesy/Civ6-2K-Online-Fix)** (and **TUcookie** for `1.0.12.72` profiles), version `2.3.1` supports verified DX11 and DX12 builds of `1.0.12.68`, `1.0.12.72`, and `1.0.12.74`, adds permanent multi-session auto-rearm, Steam restart-stub recovery (`SteamAPI_RestartAppIfNecessary`), dedicated GUI switches for continuous guarding (`持续守护`) and boot-time autostart (`开机自启`), a Windows system tray icon/menu, offers opt-in user-level proxy/AutoModDownload configuration and explicitly requested, backed-up repair of tool-marked hosts entries and mod caches; it does not automatically reset DNS/DoH/VPN interfaces or routes, exports shareable diagnostics, and builds cleanly under both MSVC and MinGW-w64. See [github.com/LelandJin/Civ6-2K-Online-Fix](https://github.com/LelandJin/Civ6-2K-Online-Fix).
+Civ6 2K Online Fix is an unofficial Windows helper for a local OpenSSL `_Mtx_unlock` initialization failure and 2K/Mod network blockers in the Steam version of Civilization VI. Forked from and crediting **[yeeesy/Civ6-2K-Online-Fix](https://github.com/yeeesy/Civ6-2K-Online-Fix)** (and **TUcookie** for `1.0.12.72` profiles), version `2.3.2` supports verified DX11 and DX12 builds of `1.0.12.68`, `1.0.12.72`, and `1.0.12.74`, adds permanent multi-session auto-rearm, Steam restart-stub recovery (`SteamAPI_RestartAppIfNecessary`), dedicated GUI switches for continuous guarding (`持续守护`) and boot-time autostart (`开机自启`), a Windows system tray icon/menu, offers opt-in user-level proxy/AutoModDownload configuration and explicitly requested, backed-up repair of tool-marked hosts entries and mod caches; it does not automatically reset DNS/DoH/VPN interfaces or routes, exports shareable diagnostics, and builds cleanly under both MSVC and MinGW-w64. See [github.com/LelandJin/Civ6-2K-Online-Fix](https://github.com/LelandJin/Civ6-2K-Online-Fix).
 
 **Security notice:** continuous guarding defaults on; sign-in autostart is opt-in. User configuration writes and automatic update checks default off. Explicit repair uses independent verified backups, not a global transaction. Logs are local; update requests contact GitHub. Existing fail-closed game-process checks and rearm eligibility remain unchanged. See the security section above.
