@@ -24,7 +24,7 @@ BEGIN
             VALUE "FileDescription", "Civilization VI 2K Online Fix\0"
             VALUE "FileVersion", CIV6FIX_VERSION_SEMVER "\0"
             VALUE "InternalName", "Civ6_2K_Online_Fix\0"
-            VALUE "LegalCopyright", "Released under the MIT License\0"
+            VALUE "LegalCopyright", "Released under MITNC-1.0 (upstream portions MIT)\0"
             VALUE "OriginalFilename", CIV6FIX_ORIGINAL_FILENAME
             VALUE "ProductName", "Civ6 2K Online Fix\0"
             VALUE "ProductVersion", CIV6FIX_VERSION_SEMVER "\0"

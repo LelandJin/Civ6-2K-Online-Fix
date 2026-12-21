@@ -1,5 +1,7 @@
 # Civilization VI 2K 在线修复工具
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 这是一个面向 Windows Steam 版《文明 VI》的非官方社区工具，用于处理一种特定情况：电脑网络正常，但游戏启动后 2K 服务一直显示离线。
 
 > 本项目与 2K、Firaxis Games、Take-Two Interactive 或 Valve 无隶属或背书关系。工具只支持源码中明确列出的游戏构建，无法确认安全时不会处理游戏进程。
@@ -124,7 +126,7 @@ Civ6_2K_Online_Fix.exe --self-test          纯离线自检
 & '.\build\Civ6_2K_Online_Fix.exe' --self-test
 ```
 
-产品版本的唯一来源是根目录 `version.json`。开发和发布规则见 [`docs/MAINTAINER.md`](docs/MAINTAINER.md)，安全报告见 [`SECURITY.md`](SECURITY.md)，贡献方式见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。项目继续沿用 [MIT 许可证](LICENSE)。
+产品版本的唯一来源是根目录 `version.json`。开发和发布规则见 [`docs/MAINTAINER.md`](docs/MAINTAINER.md)，安全报告见 [`SECURITY.md`](SECURITY.md)，贡献方式见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。本项目现采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）发布；上游 `yeeesy/Civ6-2K-Online-Fix` 原有部分的 MIT 许可证声明完整保留于 [`NOTICE`](NOTICE)。
 
 ## English summary
 
